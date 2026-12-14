@@ -14,6 +14,7 @@ from database.repository import (
     get_season_standings,
     list_managers,
     list_seasons,
+    save_league_history,
     upsert_manager,
     upsert_matchup,
     upsert_season,
@@ -22,7 +23,10 @@ from database.repository import (
 from database.stats import (
     get_all_time_standings,
     get_championship_totals,
+    get_champions_history,
     get_head_to_head,
+    get_manager_enrichment,
+    get_top_rivalries,
 )
 
 __all__ = [
@@ -31,15 +35,19 @@ __all__ = [
     "database_session",
     "get_all_time_standings",
     "get_championship_totals",
+    "get_champions_history",
     "get_connection",
     "get_head_to_head",
     "get_manager",
+    "get_manager_enrichment",
     "get_manager_seasons",
     "get_season_standings",
+    "get_top_rivalries",
     "init_db",
     "list_managers",
     "list_seasons",
     "resolve_db_path",
+    "save_league_history",
     "upsert_manager",
     "upsert_matchup",
     "upsert_season",

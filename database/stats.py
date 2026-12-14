@@ -317,3 +317,222 @@ def get_head_to_head(
         "playoff_ties": playoff_ties,
         "matchups": matchup_history,
     }
+
+
+def get_champions_history(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return season-by-season championship details ordered newest season first.
+
+    Enriches each champion row with runner-up info (from rank=2 team_seasons or
+    final playoff opponent) and championship matchup score when available.
+    """
+    champ_rows = conn.execute(
+        """
+        SELECT
+            ts.season_year,
+            ts.manager_guid,
+            m.nickname AS manager,
+            ts.team_name,
+            ts.wins,
+            ts.losses,
+            ts.ties,
+            ts.points_for
+        FROM team_seasons ts
+        JOIN managers m ON m.guid = ts.manager_guid
+        WHERE ts.is_champion = 1
+        ORDER BY ts.season_year DESC
+        """
+    ).fetchall()
+
+    runner_up_rows = conn.execute(
+        """
+        SELECT
+            ts.season_year,
+            ts.manager_guid,
+            m.nickname AS manager,
+            ts.team_name
+        FROM team_seasons ts
+        JOIN managers m ON m.guid = ts.manager_guid
+        WHERE ts.rank = 2
+        """
+    ).fetchall()
+    runner_ups_by_season: dict[int, dict[str, Any]] = {
+        int(row["season_year"]): dict(row) for row in runner_up_rows
+    }
+
+    champions: list[dict[str, Any]] = []
+    for row in champ_rows:
+        season = int(row["season_year"])
+        champ_guid = row["manager_guid"]
+        wins = int(row["wins"])
+        losses = int(row["losses"])
+        ties = int(row["ties"])
+        record = f"{wins}-{losses}-{ties}" if ties > 0 else f"{wins}-{losses}"
+
+        runner_up_entry = runner_ups_by_season.get(season)
+        runner_up_name = runner_up_entry["manager"] if runner_up_entry else "—"
+        runner_up_team = (
+            (runner_up_entry["team_name"] or runner_up_entry["manager"])
+            if runner_up_entry
+            else "—"
+        )
+        runner_up_guid = runner_up_entry["manager_guid"] if runner_up_entry else None
+
+        # Find the championship matchup (latest non-consolation playoff game
+        # involving the champion in this season, preferring the runner-up if present).
+        playoff_rows = conn.execute(
+            """
+            SELECT
+                m.week,
+                m.manager1_guid,
+                m.manager2_guid,
+                m.manager1_points,
+                m.manager2_points,
+                m1.nickname AS m1_name,
+                m2.nickname AS m2_name
+            FROM matchups m
+            JOIN managers m1 ON m1.guid = m.manager1_guid
+            JOIN managers m2 ON m2.guid = m.manager2_guid
+            WHERE m.season_year = ?
+              AND m.is_playoffs = 1
+              AND m.is_consolation = 0
+              AND (m.manager1_guid = ? OR m.manager2_guid = ?)
+            ORDER BY m.week DESC, m.id DESC
+            """,
+            (season, champ_guid, champ_guid),
+        ).fetchall()
+
+        final_game = None
+        if playoff_rows:
+            if runner_up_guid is not None:
+                final_game = next(
+                    (
+                        r
+                        for r in playoff_rows
+                        if runner_up_guid in (r["manager1_guid"], r["manager2_guid"])
+                    ),
+                    playoff_rows[0],
+                )
+            else:
+                final_game = playoff_rows[0]
+
+        championship_score = "—"
+        if final_game is not None:
+            if final_game["manager1_guid"] == champ_guid:
+                champ_pts = float(final_game["manager1_points"])
+                opp_pts = float(final_game["manager2_points"])
+                opp_name = final_game["m2_name"]
+            else:
+                champ_pts = float(final_game["manager2_points"])
+                opp_pts = float(final_game["manager1_points"])
+                opp_name = final_game["m1_name"]
+            championship_score = f"{champ_pts:.1f} - {opp_pts:.1f}"
+            if runner_up_name == "—":
+                runner_up_name = opp_name
+
+        champions.append(
+            {
+                "season": season,
+                "manager_guid": champ_guid,
+                "manager": row["manager"],
+                "team_name": row["team_name"] or row["manager"],
+                "record": record,
+                "wins": wins,
+                "losses": losses,
+                "ties": ties,
+                "points_for": round(float(row["points_for"]), 2),
+                "runner_up": runner_up_name,
+                "runner_up_team": runner_up_team,
+                "championship_score": championship_score,
+                "mvp": "—",
+            }
+        )
+
+    return champions
+
+
+def get_manager_enrichment(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    """Return supplementary per-manager stats (current team, best finish, playoffs)."""
+    latest_teams = conn.execute(
+        """
+        SELECT ts.manager_guid, ts.team_name, ts.season_year
+        FROM team_seasons ts
+        ORDER BY ts.season_year DESC
+        """
+    ).fetchall()
+    current_team_by_guid: dict[str, str] = {}
+    for row in latest_teams:
+        guid = row["manager_guid"]
+        if guid not in current_team_by_guid and row["team_name"]:
+            current_team_by_guid[guid] = row["team_name"]
+
+    best_finish_rows = conn.execute(
+        """
+        SELECT manager_guid, MIN(rank) AS best_finish
+        FROM team_seasons
+        WHERE rank IS NOT NULL
+        GROUP BY manager_guid
+        """
+    ).fetchall()
+    best_finish_by_guid: dict[str, int] = {
+        row["manager_guid"]: int(row["best_finish"]) for row in best_finish_rows
+    }
+
+    playoff_seasons_by_guid: dict[str, set[int]] = {}
+    playoff_matchup_rows = conn.execute(
+        """
+        SELECT season_year, manager1_guid, manager2_guid
+        FROM matchups
+        WHERE is_playoffs = 1 AND is_consolation = 0
+        """
+    ).fetchall()
+    for row in playoff_matchup_rows:
+        yr = int(row["season_year"])
+        playoff_seasons_by_guid.setdefault(row["manager1_guid"], set()).add(yr)
+        playoff_seasons_by_guid.setdefault(row["manager2_guid"], set()).add(yr)
+
+    champ_rows = conn.execute(
+        """
+        SELECT season_year, manager_guid
+        FROM team_seasons
+        WHERE is_champion = 1
+        """
+    ).fetchall()
+    for row in champ_rows:
+        playoff_seasons_by_guid.setdefault(row["manager_guid"], set()).add(
+            int(row["season_year"])
+        )
+
+    managers = conn.execute("SELECT guid, nickname FROM managers").fetchall()
+    result: dict[str, dict[str, Any]] = {}
+    for row in managers:
+        guid = row["guid"]
+        result[guid] = {
+            "current_team": current_team_by_guid.get(guid) or row["nickname"],
+            "best_finish": best_finish_by_guid.get(guid),
+            "playoff_appearances": len(playoff_seasons_by_guid.get(guid, set())),
+        }
+    return result
+
+
+def get_top_rivalries(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 4,
+) -> list[tuple[str, str]]:
+    """Return manager GUID pairs with the most head-to-head matchups."""
+    rows = conn.execute(
+        """
+        SELECT
+            CASE WHEN manager1_guid < manager2_guid THEN manager1_guid ELSE manager2_guid END AS g1,
+            CASE WHEN manager1_guid < manager2_guid THEN manager2_guid ELSE manager1_guid END AS g2,
+            COUNT(*) AS total_games,
+            SUM(CASE WHEN is_playoffs = 1 AND is_consolation = 0 THEN 1 ELSE 0 END) AS playoff_games
+        FROM matchups
+        GROUP BY g1, g2
+        ORDER BY total_games DESC, playoff_games DESC, g1 ASC, g2 ASC
+        LIMIT ?
+        """,
+        (max(0, limit),),
+    ).fetchall()
+    return [(row["g1"], row["g2"]) for row in rows]
+

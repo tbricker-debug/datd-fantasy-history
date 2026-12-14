@@ -212,6 +212,85 @@
       max-width: 620px;
     }
 
+    .sync-form {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 8px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .sync-input {
+      background: var(--bg-input);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      padding: 9px 12px;
+      min-height: 40px;
+      width: 190px;
+      transition: border-color var(--transition), background-color var(--transition);
+    }
+
+    .sync-input::placeholder {
+      color: var(--text-muted);
+      font-family: var(--font-sans);
+    }
+
+    .sync-input:focus {
+      outline: none;
+      border-color: var(--gold);
+      background: #101620;
+    }
+
+    .sync-btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 40px;
+      padding: 0 16px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-gold);
+      background: linear-gradient(180deg, rgba(229, 185, 76, 0.24), rgba(184, 137, 36, 0.16));
+      color: var(--gold);
+      font-family: var(--font-sans);
+      font-size: 0.86rem;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color var(--transition), border-color var(--transition), transform var(--transition), opacity var(--transition);
+    }
+
+    .sync-btn:hover:not(:disabled) {
+      background: linear-gradient(180deg, rgba(229, 185, 76, 0.34), rgba(184, 137, 36, 0.24));
+      border-color: var(--gold);
+    }
+
+    .sync-btn:active:not(:disabled) {
+      transform: scale(0.98);
+    }
+
+    .sync-btn:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
+
+    .sync-icon.spinning {
+      animation: spin 900ms linear infinite;
+    }
+
+    @keyframes spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1095,6 +1174,18 @@
       margin-bottom: 16px;
     }
 
+    .status-banner.success {
+      background: var(--emerald-soft);
+      border-color: rgba(52, 211, 153, 0.34);
+      color: #a7f3d0;
+    }
+
+    .status-banner.info {
+      background: var(--blue-soft);
+      border-color: rgba(96, 165, 250, 0.34);
+      color: #bfdbfe;
+    }
+
     .empty-state {
       padding: 28px 16px;
       text-align: center;
@@ -1228,12 +1319,13 @@
         <a class="nav-link" href="#head-to-head" id="nav-h2h">Head-to-Head</a>
       </nav>
 
-      <span class="season-tag" id="nav-seasons-span">2016–2025</span>
+      <span class="season-tag" id="nav-seasons-span">Loading…</span>
     </div>
   </header>
 
   <main id="top" class="container">
     <div id="global-error" class="status-banner" hidden role="alert"></div>
+    <div id="sync-status" class="status-banner" hidden role="status" aria-live="polite"></div>
 
     <!-- Hero & All-Time League Summary -->
     <section class="hero" aria-label="League summary">
@@ -1241,9 +1333,29 @@
         <div>
           <h1>League Hall of History</h1>
           <p class="hero-subtitle">
-            Every championship banner, all-time franchise record, and head-to-head rivalry across a decade of DATD fantasy football.
+            Every championship banner, all-time franchise record, and head-to-head rivalry across your fantasy football history.
           </p>
         </div>
+
+        <form class="sync-form" id="sync-league-form" aria-label="Sync Yahoo Fantasy league data">
+          <input
+            type="text"
+            id="sync-league-key"
+            name="league_key"
+            class="sync-input"
+            placeholder="Yahoo League Key (e.g. 449.l.12345)"
+            aria-label="Yahoo League Key"
+            autocomplete="off"
+          />
+          <button type="submit" id="sync-league-btn" class="sync-btn">
+            <svg class="sync-icon" id="sync-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <polyline points="1 20 1 14 7 14"></polyline>
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+            </svg>
+            <span id="sync-btn-label">Sync League Data</span>
+          </button>
+        </form>
       </div>
 
       <div class="kpi-grid" id="summary-kpis">
@@ -1507,7 +1619,7 @@
   <footer>
     <div class="container footer-inner">
       <span id="footer-league">DATD Fantasy League · All-Time Record Book</span>
-      <span>Standalone preview powered by Flask REST API</span>
+      <span>Powered by Yahoo Fantasy API, SQLite &amp; Flask</span>
     </div>
   </footer>
 
@@ -1527,6 +1639,7 @@
         h2hManager2: "",
         standingsChart: null,
         h2hChart: null,
+        syncing: false,
       };
 
       const $ = (id) => document.getElementById(id);
@@ -1557,8 +1670,27 @@
         banner.hidden = false;
       }
 
-      async function fetchJson(url) {
-        const res = await fetch(url);
+      function clearError() {
+        const banner = $("global-error");
+        banner.textContent = "";
+        banner.hidden = true;
+      }
+
+      function showSyncStatus(message, variant = "info") {
+        const banner = $("sync-status");
+        banner.className = `status-banner ${variant === "error" ? "" : variant}`.trim();
+        banner.textContent = message;
+        banner.hidden = false;
+      }
+
+      function clearSyncStatus() {
+        const banner = $("sync-status");
+        banner.textContent = "";
+        banner.hidden = true;
+      }
+
+      async function fetchJson(url, options) {
+        const res = await fetch(url, options);
         const payload = await res.json();
         if (!res.ok) {
           throw new Error(payload.error || `Request failed (${res.status})`);
@@ -1572,11 +1704,20 @@
         if (!data) return;
 
         $("nav-league-name").textContent = data.league_name;
-        $("nav-seasons-span").textContent = `${data.seasons_span} · ${data.total_seasons} Seasons`;
-        $("footer-league").textContent = `${data.league_name} · ${data.seasons_span}`;
+        $("nav-seasons-span").textContent =
+          data.total_seasons > 0
+            ? `${data.seasons_span} · ${data.total_seasons} Season${data.total_seasons === 1 ? "" : "s"}`
+            : "No Seasons Synced";
+        $("footer-league").textContent =
+          data.total_seasons > 0
+            ? `${data.league_name} · ${data.seasons_span}`
+            : `${data.league_name} · All-Time Record Book`;
 
         $("kpi-seasons").textContent = data.total_seasons;
-        $("kpi-span").textContent = `Seasons ${data.seasons_span}`;
+        $("kpi-span").textContent =
+          data.total_seasons > 0
+            ? `Seasons ${data.seasons_span}`
+            : "Click Sync League Data to import";
 
         const reigning = data.reigning_champion;
         if (reigning) {
@@ -1588,14 +1729,35 @@
           $("spotlight-manager-name").textContent = reigning.manager;
           $("spotlight-record").textContent = reigning.record;
           $("spotlight-points").textContent = formatNumber(reigning.points_for, 1);
-          $("spotlight-final").textContent = `${reigning.championship_score} vs ${reigning.runner_up}`;
+          $("spotlight-final").textContent =
+            reigning.championship_score !== "—" && reigning.runner_up !== "—"
+              ? `${reigning.championship_score} vs ${reigning.runner_up}`
+              : reigning.championship_score !== "—"
+                ? reigning.championship_score
+                : reigning.runner_up !== "—"
+                  ? `Runner-up: ${reigning.runner_up}`
+                  : "—";
           $("spotlight-mvp").textContent = reigning.mvp;
+        } else {
+          $("kpi-reigning").textContent = "—";
+          $("kpi-reigning-team").textContent = "No completed seasons yet";
+
+          $("spotlight-season-label").textContent = "Reigning Champion";
+          $("spotlight-team-name").textContent = "No Seasons Synced Yet";
+          $("spotlight-manager-name").textContent = "—";
+          $("spotlight-record").textContent = "—";
+          $("spotlight-points").textContent = "—";
+          $("spotlight-final").textContent = "—";
+          $("spotlight-mvp").textContent = "—";
         }
 
         const topLeader = data.title_leaders[0];
         if (topLeader) {
           $("kpi-most-titles").textContent = topLeader.manager;
-          $("kpi-most-titles-sub").textContent = `${topLeader.titles} titles (${topLeader.seasons.join(", ")})`;
+          $("kpi-most-titles-sub").textContent = `${topLeader.titles} title${topLeader.titles === 1 ? "" : "s"} (${topLeader.seasons.join(", ")})`;
+        } else {
+          $("kpi-most-titles").textContent = "—";
+          $("kpi-most-titles-sub").textContent = "No championships recorded";
         }
 
         const strip = $("title-leaders-strip");
@@ -1615,7 +1777,11 @@
 
         const grid = $("trophy-grid");
         if (!filtered.length) {
-          grid.innerHTML = `<div class="empty-state">No championships found for this filter.</div>`;
+          const emptyMsg =
+            data.champions.length === 0
+              ? "No championships recorded yet. Enter your Yahoo league key above and click Sync League Data."
+              : "No championships found for this filter.";
+          grid.innerHTML = `<div class="empty-state">${escapeHtml(emptyMsg)}</div>`;
           return;
         }
 
@@ -1702,6 +1868,11 @@
         const rows = getSortedFilteredStandings();
         const tbody = $("standings-tbody");
 
+        if (!state.standings.length) {
+          tbody.innerHTML = `<tr><td colspan="12" class="empty-state">No league data synced yet. Enter a Yahoo league key above and click Sync League Data.</td></tr>`;
+          return;
+        }
+
         if (!rows.length) {
           tbody.innerHTML = `<tr><td colspan="12" class="empty-state">No managers match "${escapeHtml(state.searchQuery)}".</td></tr>`;
           return;
@@ -1744,7 +1915,14 @@
       }
 
       function renderStandingsChart() {
-        if (typeof window.Chart === "undefined" || !state.standings.length) return;
+        if (typeof window.Chart === "undefined") return;
+        if (!state.standings.length) {
+          if (state.standingsChart) {
+            state.standingsChart.destroy();
+            state.standingsChart = null;
+          }
+          return;
+        }
 
         const metric = state.chartMetric;
         const meta = {
@@ -1837,17 +2015,32 @@
       function populateH2HSelectors() {
         const sel1 = $("h2h-manager-1");
         const sel2 = $("h2h-manager-2");
+        if (!state.managers.length) {
+          sel1.innerHTML = `<option value="">No managers synced</option>`;
+          sel2.innerHTML = `<option value="">No managers synced</option>`;
+          sel1.disabled = true;
+          sel2.disabled = true;
+          $("h2h-swap-btn").disabled = true;
+          return;
+        }
+        sel1.disabled = false;
+        sel2.disabled = false;
+        $("h2h-swap-btn").disabled = state.managers.length < 2;
         const optionsHtml = state.managers
           .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
           .join("");
         sel1.innerHTML = optionsHtml;
         sel2.innerHTML = optionsHtml;
-        sel1.value = state.h2hManager1;
-        sel2.value = state.h2hManager2;
+        if (state.h2hManager1) sel1.value = state.h2hManager1;
+        if (state.h2hManager2) sel2.value = state.h2hManager2;
       }
 
       function renderFeaturedRivalries() {
         const wrap = $("featured-rivalries");
+        if (!state.featuredRivalries.length) {
+          wrap.innerHTML = `<span class="quick-label">Classic Rivalries:</span><span class="quick-label">Sync league history to populate rivalries.</span>`;
+          return;
+        }
         const chips = state.featuredRivalries.map((r, idx) => {
           const isActive =
             (r.manager1 === state.h2hManager1 && r.manager2 === state.h2hManager2) ||
@@ -1868,6 +2061,38 @@
         wrap.innerHTML = `<span class="quick-label">Classic Rivalries:</span>${chips.join("")}`;
       }
 
+      function renderEmptyH2H() {
+        $("h2h-name-1").textContent = "—";
+        $("h2h-team-1").textContent = "—";
+        $("h2h-pts-1").textContent = "—";
+        $("h2h-name-2").textContent = "—";
+        $("h2h-team-2").textContent = "—";
+        $("h2h-pts-2").textContent = "—";
+        $("h2h-wins-1").textContent = "0";
+        $("h2h-wins-2").textContent = "0";
+        $("h2h-meetings-label").textContent = "0 Meetings";
+        $("tug-fill-a").style.width = "50%";
+        $("tug-fill-b").style.width = "50%";
+        $("tug-label-a").textContent = "0.0%";
+        $("tug-label-b").textContent = "0.0%";
+        $("h2h-playoff-record").textContent = "0 – 0";
+        $("h2h-playoff-sub").textContent = "No playoff meetings yet";
+        $("h2h-streak").textContent = "—";
+        $("h2h-streak-sub").textContent = "No active streak";
+        $("h2h-avg-margin").textContent = "—";
+        $("h2h-blowout").textContent = "—";
+        $("h2h-blowout-sub").textContent = "—";
+        $("h2h-col-m1").textContent = "Manager A";
+        $("h2h-col-m2").textContent = "Manager B";
+        $("h2h-matchups-tbody").innerHTML =
+          `<tr><td colspan="6" class="empty-state">No head-to-head data yet. Sync a Yahoo league above to explore rivalries.</td></tr>`;
+        if (state.h2hChart) {
+          state.h2hChart.destroy();
+          state.h2hChart = null;
+        }
+        renderFeaturedRivalries();
+      }
+
       function renderH2HReport(report) {
         $("h2h-name-1").textContent = report.manager1;
         $("h2h-team-1").textContent = report.manager1_team;
@@ -1882,12 +2107,12 @@
         $("h2h-meetings-label").textContent =
           report.ties > 0
             ? `${report.total_games} Meetings (${report.ties} Tie${report.ties > 1 ? "s" : ""})`
-            : `${report.total_games} Meetings`;
+            : `${report.total_games} Meeting${report.total_games === 1 ? "" : "s"}`;
 
         const pctA = Math.round(report.manager1_win_pct * 1000) / 10;
         const pctB = Math.round(report.manager2_win_pct * 1000) / 10;
-        $("tug-fill-a").style.width = `${pctA}%`;
-        $("tug-fill-b").style.width = `${pctB}%`;
+        $("tug-fill-a").style.width = report.total_games > 0 ? `${pctA}%` : "50%";
+        $("tug-fill-b").style.width = report.total_games > 0 ? `${pctB}%` : "50%";
         $("tug-label-a").textContent = `${report.manager1} · ${pctA.toFixed(1)}%`;
         $("tug-label-b").textContent = `${pctB.toFixed(1)}% · ${report.manager2}`;
 
@@ -1920,24 +2145,28 @@
         $("h2h-col-m2").textContent = report.manager2;
 
         const tbody = $("h2h-matchups-tbody");
-        tbody.innerHTML = report.matchups
-          .map((m) => {
-            const playoffBadge = m.is_playoff
-              ? `<span class="playoff-pill">Playoffs</span>`
-              : "";
-            const winClass = m.winner === report.manager1 ? "winner-a" : m.winner === report.manager2 ? "winner-b" : "";
-            return `
-              <tr>
-                <td class="align-left mono">${m.season}</td>
-                <td class="align-left">${escapeHtml(m.round_label)}${playoffBadge}</td>
-                <td class="mono ${m.winner === report.manager1 ? "winner-a" : ""}">${formatNumber(m.manager1_score, 1)}</td>
-                <td class="mono ${m.winner === report.manager2 ? "winner-b" : ""}">${formatNumber(m.manager2_score, 1)}</td>
-                <td class="mono">+${formatNumber(m.margin, 1)}</td>
-                <td class="align-left ${winClass}">${escapeHtml(m.winner)}</td>
-              </tr>
-            `;
-          })
-          .join("");
+        if (!report.matchups.length) {
+          tbody.innerHTML = `<tr><td colspan="6" class="empty-state">No head-to-head matchups recorded between these managers yet.</td></tr>`;
+        } else {
+          tbody.innerHTML = report.matchups
+            .map((m) => {
+              const playoffBadge = m.is_playoff
+                ? `<span class="playoff-pill">Playoffs</span>`
+                : "";
+              const winClass = m.winner === report.manager1 ? "winner-a" : m.winner === report.manager2 ? "winner-b" : "";
+              return `
+                <tr>
+                  <td class="align-left mono">${m.season}</td>
+                  <td class="align-left">${escapeHtml(m.round_label)}${playoffBadge}</td>
+                  <td class="mono ${m.winner === report.manager1 ? "winner-a" : ""}">${formatNumber(m.manager1_score, 1)}</td>
+                  <td class="mono ${m.winner === report.manager2 ? "winner-b" : ""}">${formatNumber(m.manager2_score, 1)}</td>
+                  <td class="mono">+${formatNumber(m.margin, 1)}</td>
+                  <td class="align-left ${winClass}">${escapeHtml(m.winner)}</td>
+                </tr>
+              `;
+            })
+            .join("");
+        }
 
         renderH2HChart(report);
         renderFeaturedRivalries();
@@ -1945,15 +2174,18 @@
 
       function renderH2HChart(report) {
         if (typeof window.Chart === "undefined") return;
+        if (state.h2hChart) {
+          state.h2hChart.destroy();
+          state.h2hChart = null;
+        }
+        if (!report.matchups.length) return;
+
         const recent = [...report.matchups].slice(0, 12).reverse();
         const labels = recent.map((m) => `${m.season} W${m.week}`);
         const scores1 = recent.map((m) => m.manager1_score);
         const scores2 = recent.map((m) => m.manager2_score);
 
         const ctx = $("h2h-chart").getContext("2d");
-        if (state.h2hChart) {
-          state.h2hChart.destroy();
-        }
 
         state.h2hChart = new Chart(ctx, {
           type: "line",
@@ -2032,8 +2264,115 @@
         }
       }
 
+      /* ---------------- Sync League Data ---------------- */
+      async function handleSyncSubmit(event) {
+        event.preventDefault();
+        if (state.syncing) return;
+
+        const input = $("sync-league-key");
+        const btn = $("sync-league-btn");
+        const icon = $("sync-icon");
+        const label = $("sync-btn-label");
+        const leagueKey = input.value.trim();
+
+        if (!leagueKey) {
+          showSyncStatus("Please enter a Yahoo league key (e.g. 449.l.12345).", "error");
+          input.focus();
+          return;
+        }
+
+        state.syncing = true;
+        btn.disabled = true;
+        input.disabled = true;
+        icon.classList.add("spinning");
+        label.textContent = "Syncing…";
+        clearError();
+        showSyncStatus(`Downloading historical seasons for ${leagueKey} from Yahoo…`, "info");
+
+        try {
+          const result = await fetchJson("/api/sync", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ league_key: leagueKey }),
+          });
+
+          const yearsText =
+            result.season_years && result.season_years.length
+              ? ` (${Math.min(...result.season_years)}–${Math.max(...result.season_years)})`
+              : "";
+          showSyncStatus(
+            `Synced ${result.seasons_synced} season${result.seasons_synced === 1 ? "" : "s"}${yearsText}, ` +
+              `${result.managers_synced} managers, and ${result.matchups_synced} matchups.`,
+            "success"
+          );
+
+          state.selectedChampFilter = "ALL";
+          await refreshDashboard();
+        } catch (err) {
+          showSyncStatus(`Sync failed: ${err.message}`, "error");
+        } finally {
+          state.syncing = false;
+          btn.disabled = false;
+          input.disabled = false;
+          icon.classList.remove("spinning");
+          label.textContent = "Sync League Data";
+        }
+      }
+
+      /* ---------------- Dashboard Data Refresh ---------------- */
+      async function refreshDashboard() {
+        try {
+          clearError();
+          const [championsRes, standingsRes, h2hRes] = await Promise.all([
+            fetchJson("/api/champions"),
+            fetchJson("/api/all-time-standings"),
+            fetchJson("/api/h2h"),
+          ]);
+
+          state.championsData = championsRes;
+          state.standings = standingsRes.standings;
+          state.managers = h2hRes.managers;
+          state.featuredRivalries = h2hRes.featured_rivalries;
+
+          const leagueKeyInput = $("sync-league-key");
+          if (leagueKeyInput && !leagueKeyInput.value.trim() && championsRes.latest_league_key) {
+            leagueKeyInput.value = championsRes.latest_league_key;
+          }
+
+          const winLeader = [...state.standings].sort((a, b) => b.wins - a.wins)[0];
+          if (winLeader) {
+            $("kpi-win-leader").textContent = winLeader.manager;
+            $("kpi-win-leader-sub").textContent = `${winLeader.wins}-${winLeader.losses} (${formatPct(winLeader.win_pct)})`;
+          } else {
+            $("kpi-win-leader").textContent = "—";
+            $("kpi-win-leader-sub").textContent = "No games recorded yet";
+          }
+
+          renderTrophyRoom();
+          renderStandingsTable();
+          renderStandingsChart();
+
+          const def = h2hRes.default_matchup;
+          if (def) {
+            state.h2hManager1 = def.manager1;
+            state.h2hManager2 = def.manager2;
+            populateH2HSelectors();
+            renderH2HReport(def);
+          } else {
+            state.h2hManager1 = "";
+            state.h2hManager2 = "";
+            populateH2HSelectors();
+            renderEmptyH2H();
+          }
+        } catch (err) {
+          showError(`Failed to load league history: ${err.message}`);
+        }
+      }
+
       /* ---------------- Event Wiring ---------------- */
       function bindEvents() {
+        $("sync-league-form").addEventListener("submit", handleSyncSubmit);
+
         $("title-leaders-strip").addEventListener("click", (e) => {
           const btn = e.target.closest("[data-champ-filter]");
           if (!btn) return;
@@ -2080,8 +2419,8 @@
 
         $("h2h-manager-1").addEventListener("change", (e) => {
           const nextM1 = e.target.value;
+          if (!nextM1) return;
           if (nextM1 === state.h2hManager2) {
-            // Auto-swap so the two selectors never collide
             const prevM1 = state.h2hManager1;
             loadH2H(nextM1, prevM1);
           } else {
@@ -2091,6 +2430,7 @@
 
         $("h2h-manager-2").addEventListener("change", (e) => {
           const nextM2 = e.target.value;
+          if (!nextM2) return;
           if (nextM2 === state.h2hManager1) {
             const prevM2 = state.h2hManager2;
             loadH2H(prevM2, nextM2);
@@ -2115,36 +2455,7 @@
       /* ---------------- Bootstrap ---------------- */
       async function init() {
         bindEvents();
-        try {
-          const [championsRes, standingsRes, h2hRes] = await Promise.all([
-            fetchJson("/api/champions"),
-            fetchJson("/api/all-time-standings"),
-            fetchJson("/api/h2h"),
-          ]);
-
-          state.championsData = championsRes;
-          state.standings = standingsRes.standings;
-          state.managers = h2hRes.managers;
-          state.featuredRivalries = h2hRes.featured_rivalries;
-
-          const winLeader = [...state.standings].sort((a, b) => b.wins - a.wins)[0];
-          if (winLeader) {
-            $("kpi-win-leader").textContent = winLeader.manager;
-            $("kpi-win-leader-sub").textContent = `${winLeader.wins}-${winLeader.losses} (${formatPct(winLeader.win_pct)})`;
-          }
-
-          renderTrophyRoom();
-          renderStandingsTable();
-          renderStandingsChart();
-
-          const def = h2hRes.default_matchup;
-          state.h2hManager1 = def.manager1;
-          state.h2hManager2 = def.manager2;
-          populateH2HSelectors();
-          renderH2HReport(def);
-        } catch (err) {
-          showError(`Failed to load league history: ${err.message}`);
-        }
+        await refreshDashboard();
       }
 
       window.addEventListener("DOMContentLoaded", init);

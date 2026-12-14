@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from yahoo_api.models import LeagueHistory
 
 
 def upsert_manager(
@@ -362,3 +365,150 @@ def get_manager_seasons(conn: sqlite3.Connection, manager_guid: str) -> list[dic
         }
         for row in rows
     ]
+
+
+def save_league_history(
+    conn: sqlite3.Connection,
+    history: LeagueHistory,
+    *,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Persist a crawled ``yahoo_api.LeagueHistory`` into SQLite.
+
+    Upserts managers, seasons, team_seasons, and completed/active matchups
+    idempotently in a single transaction (when ``commit=True``).
+    """
+    ensured_guids: set[str] = set()
+
+    def _ensure_manager(
+        guid: str,
+        nickname: str,
+        *,
+        email: str | None = None,
+        image_url: str | None = None,
+    ) -> None:
+        cleaned_guid = guid.strip()
+        if not cleaned_guid:
+            return
+        cleaned_nick = (nickname or "").strip() or cleaned_guid
+        upsert_manager(
+            conn,
+            cleaned_guid,
+            cleaned_nick,
+            email=email,
+            image_url=image_url,
+            commit=False,
+        )
+        ensured_guids.add(cleaned_guid)
+
+    for profile in history.managers.values():
+        email = profile.emails[0] if profile.emails else None
+        _ensure_manager(
+            profile.guid,
+            profile.canonical_name,
+            email=email,
+            image_url=profile.image_url,
+        )
+
+    season_years: list[int] = []
+    team_seasons_count = 0
+    matchups_count = 0
+
+    for season_data in history.seasons:
+        meta = season_data.metadata
+        year = int(meta.season)
+        num_teams = meta.num_teams if (meta.num_teams and meta.num_teams >= 2) else None
+        upsert_season(
+            conn,
+            year,
+            league_key=meta.league_key or None,
+            name=meta.name or None,
+            num_teams=num_teams,
+            is_finished=bool(meta.is_finished),
+            commit=False,
+        )
+        season_years.append(year)
+
+        for standing in season_data.standings:
+            mgr_guid = (standing.manager_guid or "").strip()
+            if not mgr_guid:
+                continue
+            if mgr_guid not in ensured_guids:
+                _ensure_manager(
+                    mgr_guid,
+                    standing.manager_nickname or standing.team_name or mgr_guid,
+                )
+
+            rank = standing.rank if (standing.rank is not None and standing.rank >= 1) else None
+            is_champion = bool(meta.is_finished and rank == 1)
+            upsert_team_season(
+                conn,
+                year,
+                mgr_guid,
+                rank=rank,
+                wins=max(0, int(standing.wins)),
+                losses=max(0, int(standing.losses)),
+                ties=max(0, int(standing.ties)),
+                points_for=float(standing.points_for),
+                points_against=float(standing.points_against),
+                is_champion=is_champion,
+                team_key=standing.team_key or None,
+                team_name=standing.team_name or None,
+                commit=False,
+            )
+            team_seasons_count += 1
+
+        for matchup in season_data.matchups:
+            if len(matchup.teams) != 2 or matchup.week < 1:
+                continue
+            if matchup.status and matchup.status.strip().lower() == "preevent":
+                continue
+
+            t1, t2 = matchup.teams[0], matchup.teams[1]
+            guid1 = (t1.manager_guid or "").strip()
+            guid2 = (t2.manager_guid or "").strip()
+            if not guid1 or not guid2 or guid1 == guid2:
+                continue
+
+            if guid1 not in ensured_guids:
+                _ensure_manager(guid1, t1.team_name or guid1)
+            if guid2 not in ensured_guids:
+                _ensure_manager(guid2, t2.team_name or guid2)
+
+            if matchup.is_tied:
+                winner_guid: str | None = None
+                is_tie: bool | None = True
+            elif matchup.winner_manager_guid in (guid1, guid2):
+                winner_guid = matchup.winner_manager_guid
+                is_tie = False
+            else:
+                winner_guid = None
+                is_tie = None
+
+            upsert_matchup(
+                conn,
+                year,
+                int(matchup.week),
+                guid1,
+                guid2,
+                float(t1.points),
+                float(t2.points),
+                winner_guid=winner_guid,
+                is_tie=is_tie,
+                is_playoffs=bool(matchup.is_playoffs),
+                is_consolation=bool(matchup.is_consolation),
+                commit=False,
+            )
+            matchups_count += 1
+
+    if commit:
+        conn.commit()
+
+    return {
+        "seasons_synced": len(season_years),
+        "season_years": sorted(set(season_years), reverse=True),
+        "managers_synced": len(ensured_guids),
+        "team_seasons_synced": team_seasons_count,
+        "matchups_synced": matchups_count,
+    }
+

@@ -1,291 +1,39 @@
 """Flask web server for the DATD Fantasy History dashboard.
 
-Serves ``static/index.html`` and exposes JSON REST endpoints backed by
-realistic standalone placeholder data until the SQLite database layer is
-integrated.
+Serves ``static/index.html`` and exposes JSON REST endpoints backed by SQLite
+via the ``database`` package, plus ``POST /api/sync`` to crawl historical Yahoo
+Fantasy seasons via ``yahoo_api`` and store them locally.
 """
 
 from __future__ import annotations
 
-import hashlib
 import os
-import random
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 from flask import Flask, jsonify, request, send_from_directory
 
-LEAGUE_NAME = "DATD Fantasy League"
-SEASONS_SPAN = "2016–2025"
+from database import (
+    database_session,
+    get_all_time_standings,
+    get_championship_totals,
+    get_champions_history,
+    get_head_to_head,
+    get_manager_enrichment,
+    get_top_rivalries,
+    list_managers,
+    list_seasons,
+    save_league_history,
+)
+from yahoo_api import (
+    LeagueHistoryCrawler,
+    YahooAPIError,
+    YahooAuthError,
+    YahooConfigError,
+    YahooRateLimitError,
+)
 
-# ---------------------------------------------------------------------------
-# Realistic placeholder dataset (10 managers across 10 seasons: 2016-2025)
-# ---------------------------------------------------------------------------
-
-CHAMPIONS_DATA: list[dict[str, Any]] = [
-    {
-        "season": 2025,
-        "manager": "Travis B.",
-        "team_name": "Gridiron Syndicate",
-        "record": "12-2",
-        "wins": 12,
-        "losses": 2,
-        "points_for": 1948.6,
-        "runner_up": "Marcus V.",
-        "runner_up_team": "Sunday Blitzers",
-        "championship_score": "142.8 - 129.4",
-        "mvp": "Ja'Marr Chase",
-    },
-    {
-        "season": 2024,
-        "manager": "Elena R.",
-        "team_name": "Fourth & Glory",
-        "record": "11-3",
-        "wins": 11,
-        "losses": 3,
-        "points_for": 1882.4,
-        "runner_up": "Travis B.",
-        "runner_up_team": "Gridiron Syndicate",
-        "championship_score": "136.2 - 131.7",
-        "mvp": "Saquon Barkley",
-    },
-    {
-        "season": 2023,
-        "manager": "Marcus V.",
-        "team_name": "Sunday Blitzers",
-        "record": "11-3",
-        "wins": 11,
-        "losses": 3,
-        "points_for": 1911.0,
-        "runner_up": "Devon K.",
-        "runner_up_team": "Red Zone Rebels",
-        "championship_score": "151.4 - 118.9",
-        "mvp": "Christian McCaffrey",
-    },
-    {
-        "season": 2022,
-        "manager": "Jordan P.",
-        "team_name": "Endzone Architects",
-        "record": "10-4",
-        "wins": 10,
-        "losses": 4,
-        "points_for": 1805.2,
-        "runner_up": "Elena R.",
-        "runner_up_team": "Fourth & Glory",
-        "championship_score": "128.6 - 124.1",
-        "mvp": "Justin Jefferson",
-    },
-    {
-        "season": 2021,
-        "manager": "Travis B.",
-        "team_name": "Gridiron Syndicate",
-        "record": "11-3",
-        "wins": 11,
-        "losses": 3,
-        "points_for": 1869.8,
-        "runner_up": "Caleb M.",
-        "runner_up_team": "Two-Minute Drill",
-        "championship_score": "147.0 - 112.5",
-        "mvp": "Cooper Kupp",
-    },
-    {
-        "season": 2020,
-        "manager": "Devon K.",
-        "team_name": "Red Zone Rebels",
-        "record": "10-4",
-        "wins": 10,
-        "losses": 4,
-        "points_for": 1834.5,
-        "runner_up": "Marcus V.",
-        "runner_up_team": "Sunday Blitzers",
-        "championship_score": "161.3 - 138.2",
-        "mvp": "Alvin Kamara",
-    },
-    {
-        "season": 2019,
-        "manager": "Elena R.",
-        "team_name": "Fourth & Glory",
-        "record": "12-2",
-        "wins": 12,
-        "losses": 2,
-        "points_for": 1922.1,
-        "runner_up": "Samira T.",
-        "runner_up_team": "Audible Chaos",
-        "championship_score": "139.5 - 121.8",
-        "mvp": "Lamar Jackson",
-    },
-    {
-        "season": 2018,
-        "manager": "Travis B.",
-        "team_name": "Gridiron Syndicate",
-        "record": "10-4",
-        "wins": 10,
-        "losses": 4,
-        "points_for": 1796.4,
-        "runner_up": "Jordan P.",
-        "runner_up_team": "Endzone Architects",
-        "championship_score": "133.9 - 129.0",
-        "mvp": "Patrick Mahomes",
-    },
-    {
-        "season": 2017,
-        "manager": "Caleb M.",
-        "team_name": "Two-Minute Drill",
-        "record": "9-5",
-        "wins": 9,
-        "losses": 5,
-        "points_for": 1712.8,
-        "runner_up": "Hannah L.",
-        "runner_up_team": "Pocket Protectors",
-        "championship_score": "125.4 - 119.6",
-        "mvp": "Todd Gurley",
-    },
-    {
-        "season": 2016,
-        "manager": "Marcus V.",
-        "team_name": "Sunday Blitzers",
-        "record": "11-3",
-        "wins": 11,
-        "losses": 3,
-        "points_for": 1844.0,
-        "runner_up": "Travis B.",
-        "runner_up_team": "Gridiron Syndicate",
-        "championship_score": "138.1 - 122.4",
-        "mvp": "David Johnson",
-    },
-]
-
-_BASE_STANDINGS: list[dict[str, Any]] = [
-    {
-        "manager": "Travis B.",
-        "current_team": "Gridiron Syndicate",
-        "seasons": 10,
-        "wins": 91,
-        "losses": 49,
-        "ties": 0,
-        "points_for": 17842.4,
-        "points_against": 16110.2,
-        "championships": 3,
-        "playoff_appearances": 8,
-        "best_finish": 1,
-    },
-    {
-        "manager": "Elena R.",
-        "current_team": "Fourth & Glory",
-        "seasons": 10,
-        "wins": 86,
-        "losses": 54,
-        "ties": 0,
-        "points_for": 17590.8,
-        "points_against": 16245.5,
-        "championships": 2,
-        "playoff_appearances": 8,
-        "best_finish": 1,
-    },
-    {
-        "manager": "Marcus V.",
-        "current_team": "Sunday Blitzers",
-        "seasons": 10,
-        "wins": 83,
-        "losses": 56,
-        "ties": 1,
-        "points_for": 17624.1,
-        "points_against": 16488.0,
-        "championships": 2,
-        "playoff_appearances": 7,
-        "best_finish": 1,
-    },
-    {
-        "manager": "Devon K.",
-        "current_team": "Red Zone Rebels",
-        "seasons": 10,
-        "wins": 76,
-        "losses": 64,
-        "ties": 0,
-        "points_for": 16985.6,
-        "points_against": 16520.9,
-        "championships": 1,
-        "playoff_appearances": 6,
-        "best_finish": 1,
-    },
-    {
-        "manager": "Jordan P.",
-        "current_team": "Endzone Architects",
-        "seasons": 10,
-        "wins": 73,
-        "losses": 66,
-        "ties": 1,
-        "points_for": 16812.3,
-        "points_against": 16601.4,
-        "championships": 1,
-        "playoff_appearances": 6,
-        "best_finish": 1,
-    },
-    {
-        "manager": "Caleb M.",
-        "current_team": "Two-Minute Drill",
-        "seasons": 10,
-        "wins": 68,
-        "losses": 72,
-        "ties": 0,
-        "points_for": 16440.7,
-        "points_against": 16792.1,
-        "championships": 1,
-        "playoff_appearances": 5,
-        "best_finish": 1,
-    },
-    {
-        "manager": "Samira T.",
-        "current_team": "Audible Chaos",
-        "seasons": 9,
-        "wins": 61,
-        "losses": 65,
-        "ties": 0,
-        "points_for": 15022.9,
-        "points_against": 15118.4,
-        "championships": 0,
-        "playoff_appearances": 4,
-        "best_finish": 2,
-    },
-    {
-        "manager": "Hannah L.",
-        "current_team": "Pocket Protectors",
-        "seasons": 10,
-        "wins": 62,
-        "losses": 78,
-        "ties": 0,
-        "points_for": 15984.2,
-        "points_against": 16640.8,
-        "championships": 0,
-        "playoff_appearances": 4,
-        "best_finish": 2,
-    },
-    {
-        "manager": "Noah W.",
-        "current_team": "Hail Mary Express",
-        "seasons": 8,
-        "wins": 47,
-        "losses": 65,
-        "ties": 0,
-        "points_for": 12796.5,
-        "points_against": 13410.6,
-        "championships": 0,
-        "playoff_appearances": 2,
-        "best_finish": 3,
-    },
-    {
-        "manager": "Riley C.",
-        "current_team": "Waiver Wire Wolves",
-        "seasons": 9,
-        "wins": 46,
-        "losses": 80,
-        "ties": 0,
-        "points_for": 13844.1,
-        "points_against": 15015.7,
-        "championships": 0,
-        "playoff_appearances": 1,
-        "best_finish": 4,
-    },
-]
+DEFAULT_LEAGUE_NAME = "DATD Fantasy League"
 
 SORTABLE_STANDINGS_FIELDS = {
     "manager",
@@ -304,197 +52,145 @@ SORTABLE_STANDINGS_FIELDS = {
 }
 
 
-def _enrich_standings() -> list[dict[str, Any]]:
-    """Compute derived metrics (win_pct, point_diff, ppg) for standings."""
-    enriched: list[dict[str, Any]] = []
-    for entry in _BASE_STANDINGS:
-        games = entry["wins"] + entry["losses"] + entry["ties"]
-        win_pct = round((entry["wins"] + 0.5 * entry["ties"]) / games, 4) if games else 0.0
-        point_diff = round(entry["points_for"] - entry["points_against"], 1)
-        ppg = round(entry["points_for"] / games, 2) if games else 0.0
-        enriched.append(
+def _get_league_summary(conn: Any) -> dict[str, Any]:
+    """Derive league display metadata from stored seasons."""
+    seasons = list_seasons(conn)
+    if not seasons:
+        return {
+            "league_name": DEFAULT_LEAGUE_NAME,
+            "seasons_span": "No seasons synced",
+            "total_seasons": 0,
+            "latest_league_key": None,
+        }
+
+    years = [int(s["year"]) for s in seasons]
+    min_year, max_year = min(years), max(years)
+    span = str(max_year) if min_year == max_year else f"{min_year}–{max_year}"
+
+    league_name = next(
+        (s["name"] for s in seasons if s.get("name")),
+        DEFAULT_LEAGUE_NAME,
+    )
+    latest_league_key = next(
+        (s["league_key"] for s in seasons if s.get("league_key")),
+        None,
+    )
+    return {
+        "league_name": league_name,
+        "seasons_span": span,
+        "total_seasons": len(seasons),
+        "latest_league_key": latest_league_key,
+    }
+
+
+def _build_standings_rows(conn: Any) -> list[dict[str, Any]]:
+    """Query SQLite all-time standings and enrich with dashboard metrics."""
+    raw_standings = get_all_time_standings(conn, min_seasons=1)
+    enrichment = get_manager_enrichment(conn)
+
+    rows: list[dict[str, Any]] = []
+    for entry in raw_standings:
+        guid = entry["guid"]
+        extra = enrichment.get(
+            guid,
             {
-                **entry,
+                "current_team": entry["nickname"],
+                "best_finish": None,
+                "playoff_appearances": 0,
+            },
+        )
+        games = int(entry["total_games"])
+        points_for = float(entry["points_for"])
+        ppg = round(points_for / games, 2) if games else 0.0
+
+        rows.append(
+            {
+                "rank": entry["rank"],
+                "guid": guid,
+                "manager": entry["nickname"],
+                "current_team": extra["current_team"],
+                "seasons": entry["seasons_played"],
+                "wins": entry["wins"],
+                "losses": entry["losses"],
+                "ties": entry["ties"],
                 "games": games,
-                "win_pct": win_pct,
-                "point_diff": point_diff,
+                "win_pct": entry["win_pct"],
+                "points_for": entry["points_for"],
+                "points_against": entry["points_against"],
+                "point_diff": entry["point_differential"],
                 "ppg": ppg,
+                "championships": entry["championships"],
+                "playoff_appearances": extra["playoff_appearances"],
+                "best_finish": extra["best_finish"],
+                "avg_finish": entry["avg_finish"],
             }
         )
-    enriched.sort(key=lambda r: (-r["win_pct"], -r["points_for"]))
-    for idx, row in enumerate(enriched, start=1):
-        row["rank"] = idx
-    return enriched
+    return rows
 
 
-ALL_TIME_STANDINGS: list[dict[str, Any]] = _enrich_standings()
-MANAGERS_BY_NAME: dict[str, dict[str, Any]] = {
-    row["manager"]: row for row in ALL_TIME_STANDINGS
-}
-MANAGER_NAMES: list[str] = [row["manager"] for row in ALL_TIME_STANDINGS]
+def _format_round_label(week: int, *, is_playoffs: bool, is_consolation: bool) -> str:
+    if is_consolation:
+        return f"Consolation · Wk {week}"
+    if is_playoffs:
+        return f"Playoffs · Wk {week}"
+    return f"Week {week}"
 
 
-def _build_title_leaders() -> list[dict[str, Any]]:
-    counts: dict[str, list[int]] = {}
-    for champ in CHAMPIONS_DATA:
-        counts.setdefault(champ["manager"], []).append(champ["season"])
-    leaders = [
-        {
-            "manager": mgr,
-            "titles": len(seasons),
-            "seasons": sorted(seasons, reverse=True),
-            "team_name": MANAGERS_BY_NAME[mgr]["current_team"],
-        }
-        for mgr, seasons in counts.items()
-    ]
-    leaders.sort(key=lambda item: (-item["titles"], -max(item["seasons"]), item["manager"]))
-    return leaders
+def _build_h2h_report(
+    conn: Any,
+    guid1: str,
+    guid2: str,
+    enrichment: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute a dashboard-formatted head-to-head rivalry report from SQLite."""
+    raw = get_head_to_head(conn, guid1, guid2)
+    m1_name = raw["manager_a"]["nickname"]
+    m2_name = raw["manager_b"]["nickname"]
+    m1_team = enrichment.get(guid1, {}).get("current_team") or m1_name
+    m2_team = enrichment.get(guid2, {}).get("current_team") or m2_name
 
-
-def _generate_canonical_matchups(mgr_a: str, mgr_b: str) -> list[dict[str, Any]]:
-    """Generate deterministic, realistic matchup history for an ordered pair.
-
-    The canonical pair is sorted alphabetically so querying ``(A, B)`` and
-    ``(B, A)`` always produces exact mirror results.
-    """
-    first, second = sorted((mgr_a, mgr_b))
-    seed_bytes = hashlib.sha256(f"datd-h2h::{first}::{second}".encode("utf-8")).digest()
-    rng = random.Random(int.from_bytes(seed_bytes[:8], "big"))
-
-    stat_a = MANAGERS_BY_NAME[first]
-    stat_b = MANAGERS_BY_NAME[second]
-
-    shared_seasons = min(stat_a["seasons"], stat_b["seasons"])
-    start_season = 2025 - shared_seasons + 1
-    matchups: list[dict[str, Any]] = []
-
-    for season in range(start_season, 2026):
-        meetings = 2 if rng.random() < 0.65 else 1
-        weeks = sorted(rng.sample(range(1, 15), k=meetings))
-        for week in weeks:
-            score_a = round(max(68.0, rng.gauss(stat_a["ppg"], 20.5)), 1)
-            score_b = round(max(68.0, rng.gauss(stat_b["ppg"], 20.5)), 1)
-            if score_a == score_b:
-                score_a = round(score_a + 0.4, 1)
-            winner = first if score_a > score_b else second
-            matchups.append(
-                {
-                    "season": season,
-                    "week": week,
-                    "is_playoff": False,
-                    "round_label": f"Week {week}",
-                    "first_score": score_a,
-                    "second_score": score_b,
-                    "winner": winner,
-                }
-            )
-
-        # Include actual championship finals if these two met in the title game
-        champ_game = next(
-            (
-                c
-                for c in CHAMPIONS_DATA
-                if c["season"] == season
-                and {c["manager"], c["runner_up"]} == {first, second}
-            ),
-            None,
-        )
-        if champ_game is not None:
-            win_pts_str, lose_pts_str = champ_game["championship_score"].split(" - ")
-            win_pts, lose_pts = float(win_pts_str), float(lose_pts_str)
-            score_a = win_pts if champ_game["manager"] == first else lose_pts
-            score_b = win_pts if champ_game["manager"] == second else lose_pts
-            matchups.append(
-                {
-                    "season": season,
-                    "week": 17,
-                    "is_playoff": True,
-                    "round_label": "Championship",
-                    "first_score": score_a,
-                    "second_score": score_b,
-                    "winner": champ_game["manager"],
-                }
-            )
-        elif rng.random() < 0.18:
-            playoff_week = rng.choice([15, 16])
-            score_a = round(max(75.0, rng.gauss(stat_a["ppg"] + 4.0, 19.0)), 1)
-            score_b = round(max(75.0, rng.gauss(stat_b["ppg"] + 4.0, 19.0)), 1)
-            if score_a == score_b:
-                score_a = round(score_a + 0.6, 1)
-            winner = first if score_a > score_b else second
-            matchups.append(
-                {
-                    "season": season,
-                    "week": playoff_week,
-                    "is_playoff": True,
-                    "round_label": "Quarterfinal" if playoff_week == 15 else "Semifinal",
-                    "first_score": score_a,
-                    "second_score": score_b,
-                    "winner": winner,
-                }
-            )
-
-    matchups.sort(key=lambda m: (m["season"], m["week"]))
-    return matchups
-
-
-def build_h2h_report(manager1: str, manager2: str) -> dict[str, Any]:
-    """Compute a complete head-to-head rivalry report for two managers."""
-    first, _ = sorted((manager1, manager2))
-    raw_matchups = _generate_canonical_matchups(manager1, manager2)
-
-    m1_wins = 0
-    m2_wins = 0
-    ties = 0
-    m1_points = 0.0
-    m2_points = 0.0
-    m1_playoff_wins = 0
-    m2_playoff_wins = 0
     margins: list[float] = []
     largest_win: dict[str, Any] | None = None
     history: list[dict[str, Any]] = []
 
-    for m in raw_matchups:
-        if manager1 == first:
-            s1, s2 = m["first_score"], m["second_score"]
-        else:
-            s1, s2 = m["second_score"], m["first_score"]
-
-        m1_points += s1
-        m2_points += s2
-        margin = round(abs(s1 - s2), 1)
+    for m in raw["matchups"]:
+        s1 = float(m["manager_a_points"])
+        s2 = float(m["manager_b_points"])
+        margin = round(abs(s1 - s2), 2)
         margins.append(margin)
 
-        if s1 > s2:
-            m1_wins += 1
-            if m["is_playoff"]:
-                m1_playoff_wins += 1
-            winner = manager1
-        elif s2 > s1:
-            m2_wins += 1
-            if m["is_playoff"]:
-                m2_playoff_wins += 1
-            winner = manager2
-        else:
-            ties += 1
-            winner = "Tie"
+        is_playoff = bool(m["is_playoffs"])
+        is_consolation = bool(m["is_consolation"])
+        round_label = _format_round_label(
+            int(m["week"]),
+            is_playoffs=is_playoff,
+            is_consolation=is_consolation,
+        )
 
-        if largest_win is None or margin > largest_win["margin"]:
+        if m["is_tie"] or m["winner_guid"] is None:
+            winner = "Tie"
+        elif m["winner_guid"] == guid1:
+            winner = m1_name
+        else:
+            winner = m2_name
+
+        if winner != "Tie" and (largest_win is None or margin > largest_win["margin"]):
             largest_win = {
                 "manager": winner,
                 "margin": margin,
-                "season": m["season"],
-                "week": m["week"],
-                "round_label": m["round_label"],
+                "season": int(m["season_year"]),
+                "week": int(m["week"]),
+                "round_label": round_label,
                 "score": f"{max(s1, s2):.1f} - {min(s1, s2):.1f}",
             }
 
         history.append(
             {
-                "season": m["season"],
-                "week": m["week"],
-                "is_playoff": m["is_playoff"],
-                "round_label": m["round_label"],
+                "season": int(m["season_year"]),
+                "week": int(m["week"]),
+                "is_playoff": is_playoff,
+                "is_consolation": is_consolation,
+                "round_label": round_label,
                 "manager1_score": s1,
                 "manager2_score": s2,
                 "margin": margin,
@@ -502,12 +198,9 @@ def build_h2h_report(manager1: str, manager2: str) -> dict[str, Any]:
             }
         )
 
-    total_games = len(history)
-    m1_win_pct = round((m1_wins + 0.5 * ties) / total_games, 4) if total_games else 0.0
-    m2_win_pct = round((m2_wins + 0.5 * ties) / total_games, 4) if total_games else 0.0
+    total_games = int(raw["total_games"])
     avg_margin = round(sum(margins) / total_games, 1) if total_games else 0.0
 
-    # Calculate active winning streak from most recent game backward
     streak_manager: str | None = None
     streak_count = 0
     for game in reversed(history):
@@ -522,25 +215,28 @@ def build_h2h_report(manager1: str, manager2: str) -> dict[str, Any]:
             break
 
     return {
-        "manager1": manager1,
-        "manager1_team": MANAGERS_BY_NAME[manager1]["current_team"],
-        "manager2": manager2,
-        "manager2_team": MANAGERS_BY_NAME[manager2]["current_team"],
+        "manager1": m1_name,
+        "manager1_guid": guid1,
+        "manager1_team": m1_team,
+        "manager2": m2_name,
+        "manager2_guid": guid2,
+        "manager2_team": m2_team,
         "total_games": total_games,
-        "manager1_wins": m1_wins,
-        "manager2_wins": m2_wins,
-        "ties": ties,
-        "manager1_win_pct": m1_win_pct,
-        "manager2_win_pct": m2_win_pct,
-        "manager1_points": round(m1_points, 1),
-        "manager2_points": round(m2_points, 1),
-        "manager1_ppg": round(m1_points / total_games, 1) if total_games else 0.0,
-        "manager2_ppg": round(m2_points / total_games, 1) if total_games else 0.0,
+        "manager1_wins": int(raw["manager_a_wins"]),
+        "manager2_wins": int(raw["manager_b_wins"]),
+        "ties": int(raw["ties"]),
+        "manager1_win_pct": raw["manager_a_win_pct"],
+        "manager2_win_pct": raw["manager_b_win_pct"],
+        "manager1_points": round(float(raw["manager_a_points_for"]), 2),
+        "manager2_points": round(float(raw["manager_b_points_for"]), 2),
+        "manager1_ppg": round(float(raw["manager_a_avg_points"]), 2),
+        "manager2_ppg": round(float(raw["manager_b_avg_points"]), 2),
         "avg_margin": avg_margin,
         "playoff_record": {
-            "manager1_wins": m1_playoff_wins,
-            "manager2_wins": m2_playoff_wins,
-            "total_games": m1_playoff_wins + m2_playoff_wins,
+            "manager1_wins": int(raw["manager_a_playoff_wins"]),
+            "manager2_wins": int(raw["manager_b_playoff_wins"]),
+            "ties": int(raw["playoff_ties"]),
+            "total_games": int(raw["playoff_games"]),
         },
         "current_streak": {
             "manager": streak_manager,
@@ -551,18 +247,45 @@ def build_h2h_report(manager1: str, manager2: str) -> dict[str, Any]:
     }
 
 
-FEATURED_RIVALRY_PAIRS: list[tuple[str, str]] = [
-    ("Travis B.", "Marcus V."),
-    ("Travis B.", "Elena R."),
-    ("Elena R.", "Jordan P."),
-    ("Marcus V.", "Devon K."),
-]
+def _resolve_manager_guid(
+    query: str,
+    managers: list[dict[str, Any]],
+) -> str | None:
+    """Resolve a manager identifier by exact GUID, case-insensitive GUID, or nickname."""
+    cleaned = query.strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+
+    for mgr in managers:
+        if mgr["guid"] == cleaned:
+            return mgr["guid"]
+    for mgr in managers:
+        if mgr["guid"].lower() == lowered:
+            return mgr["guid"]
+    for mgr in managers:
+        if mgr["nickname"].lower() == lowered:
+            return mgr["guid"]
+    return None
 
 
-def create_app() -> Flask:
-    """Create and configure the Flask application."""
+def create_app(
+    db_path: str | Path | None = None,
+    *,
+    crawler_factory: Callable[[], LeagueHistoryCrawler] | None = None,
+) -> Flask:
+    """Create and configure the Flask application backed by SQLite."""
     static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
     flask_app = Flask(__name__, static_folder=static_dir, static_url_path="/static")
+    flask_app.config["DB_PATH"] = db_path
+
+    # Eagerly initialize when a caller provides an explicit DB path.
+    if db_path is not None:
+        with database_session(db_path, initialize=True):
+            pass
+
+    def _open_db():
+        return database_session(flask_app.config["DB_PATH"], initialize=True)
 
     @flask_app.route("/")
     def index() -> Any:
@@ -571,29 +294,59 @@ def create_app() -> Flask:
 
     @flask_app.route("/api/champions", methods=["GET"])
     def api_champions() -> Any:
-        """Return season-by-season champions and title leaderboard."""
+        """Return season-by-season champions and title leaderboard from SQLite."""
         manager_filter = request.args.get("manager", "").strip()
-        champions = CHAMPIONS_DATA
+
+        with _open_db() as conn:
+            summary = _get_league_summary(conn)
+            all_champions = get_champions_history(conn)
+            enrichment = get_manager_enrichment(conn)
+            champ_totals = get_championship_totals(conn, include_zero=False)
+
+        title_leaders = [
+            {
+                "manager": item["nickname"],
+                "manager_guid": item["guid"],
+                "titles": item["championships"],
+                "seasons": sorted(item["championship_years"], reverse=True),
+                "team_name": enrichment.get(item["guid"], {}).get("current_team")
+                or item["nickname"],
+            }
+            for item in champ_totals
+        ]
+        title_leaders.sort(
+            key=lambda item: (
+                -item["titles"],
+                -max(item["seasons"]) if item["seasons"] else 0,
+                item["manager"].lower(),
+            )
+        )
+
+        champions = all_champions
         if manager_filter:
+            lowered = manager_filter.lower()
             champions = [
                 c
-                for c in CHAMPIONS_DATA
-                if c["manager"].lower() == manager_filter.lower()
+                for c in all_champions
+                if c["manager"].lower() == lowered
+                or c["manager_guid"].lower() == lowered
             ]
+
         return jsonify(
             {
-                "league_name": LEAGUE_NAME,
-                "seasons_span": SEASONS_SPAN,
-                "total_seasons": len(CHAMPIONS_DATA),
-                "reigning_champion": CHAMPIONS_DATA[0],
-                "title_leaders": _build_title_leaders(),
+                "league_name": summary["league_name"],
+                "seasons_span": summary["seasons_span"],
+                "total_seasons": summary["total_seasons"],
+                "latest_league_key": summary["latest_league_key"],
+                "reigning_champion": all_champions[0] if all_champions else None,
+                "title_leaders": title_leaders,
                 "champions": champions,
             }
         )
 
     @flask_app.route("/api/all-time-standings", methods=["GET"])
     def api_all_time_standings() -> Any:
-        """Return all-time manager standings with optional sorting."""
+        """Return all-time manager standings from SQLite with optional sorting."""
         sort_by = request.args.get("sort_by", "win_pct").strip()
         order = request.args.get("order", "desc").strip().lower()
 
@@ -614,24 +367,36 @@ def create_app() -> Flask:
                 400,
             )
 
+        with _open_db() as conn:
+            summary = _get_league_summary(conn)
+            standings = _build_standings_rows(conn)
+
         reverse = order == "desc"
         if sort_by == "manager":
             rows = sorted(
-                ALL_TIME_STANDINGS,
+                standings,
                 key=lambda r: r["manager"].lower(),
                 reverse=reverse,
             )
+        elif sort_by == "best_finish":
+            with_finish = [r for r in standings if r["best_finish"] is not None]
+            without_finish = [r for r in standings if r["best_finish"] is None]
+            with_finish.sort(
+                key=lambda r: (r["best_finish"], -r["win_pct"], -r["points_for"]),
+                reverse=reverse,
+            )
+            rows = with_finish + without_finish
         else:
             rows = sorted(
-                ALL_TIME_STANDINGS,
+                standings,
                 key=lambda r: (r[sort_by], r["win_pct"], r["points_for"]),
                 reverse=reverse,
             )
 
         return jsonify(
             {
-                "league_name": LEAGUE_NAME,
-                "seasons_span": SEASONS_SPAN,
+                "league_name": summary["league_name"],
+                "seasons_span": summary["seasons_span"],
                 "total_managers": len(rows),
                 "sort_by": sort_by,
                 "order": order,
@@ -641,72 +406,176 @@ def create_app() -> Flask:
 
     @flask_app.route("/api/h2h", methods=["GET"])
     def api_h2h() -> Any:
-        """Return head-to-head rivalry stats or the list of managers and featured rivalries."""
+        """Return head-to-head rivalry stats or overview from SQLite."""
         manager1 = request.args.get("manager1", "").strip()
         manager2 = request.args.get("manager2", "").strip()
 
-        if not manager1 and not manager2:
-            featured = []
-            for m1, m2 in FEATURED_RIVALRY_PAIRS:
-                report = build_h2h_report(m1, m2)
-                featured.append(
+        with _open_db() as conn:
+            summary = _get_league_summary(conn)
+            all_managers = list_managers(conn)
+            standings = get_all_time_standings(conn, min_seasons=1)
+            enrichment = get_manager_enrichment(conn)
+
+            # Prefer active managers ordered by all-time rank for UI dropdowns;
+            # fall back to all registered managers if no seasons exist yet.
+            ordered_managers = (
+                [{"guid": s["guid"], "nickname": s["nickname"]} for s in standings]
+                if standings
+                else [{"guid": m["guid"], "nickname": m["nickname"]} for m in all_managers]
+            )
+            manager_names = [m["nickname"] for m in ordered_managers]
+
+            if not manager1 and not manager2:
+                top_pairs = get_top_rivalries(conn, limit=4)
+                featured = []
+                for g1, g2 in top_pairs:
+                    report = _build_h2h_report(conn, g1, g2, enrichment)
+                    featured.append(
+                        {
+                            "manager1": report["manager1"],
+                            "manager1_guid": report["manager1_guid"],
+                            "manager2": report["manager2"],
+                            "manager2_guid": report["manager2_guid"],
+                            "manager1_wins": report["manager1_wins"],
+                            "manager2_wins": report["manager2_wins"],
+                            "ties": report["ties"],
+                            "total_games": report["total_games"],
+                            "playoff_games": report["playoff_record"]["total_games"],
+                        }
+                    )
+
+                default_matchup = None
+                if top_pairs:
+                    default_matchup = _build_h2h_report(
+                        conn, top_pairs[0][0], top_pairs[0][1], enrichment
+                    )
+                elif len(ordered_managers) >= 2:
+                    default_matchup = _build_h2h_report(
+                        conn,
+                        ordered_managers[0]["guid"],
+                        ordered_managers[1]["guid"],
+                        enrichment,
+                    )
+
+                return jsonify(
                     {
-                        "manager1": report["manager1"],
-                        "manager2": report["manager2"],
-                        "manager1_wins": report["manager1_wins"],
-                        "manager2_wins": report["manager2_wins"],
-                        "ties": report["ties"],
-                        "total_games": report["total_games"],
-                        "playoff_games": report["playoff_record"]["total_games"],
+                        "league_name": summary["league_name"],
+                        "managers": manager_names,
+                        "managers_detail": ordered_managers,
+                        "featured_rivalries": featured,
+                        "default_matchup": default_matchup,
                     }
                 )
-            return jsonify(
-                {
-                    "league_name": LEAGUE_NAME,
-                    "managers": MANAGER_NAMES,
-                    "featured_rivalries": featured,
-                    "default_matchup": build_h2h_report(*FEATURED_RIVALRY_PAIRS[0]),
-                }
-            )
 
-        if not manager1 or not manager2:
+            if not manager1 or not manager2:
+                return (
+                    jsonify(
+                        {
+                            "error": (
+                                "Both 'manager1' and 'manager2' query parameters are required."
+                            )
+                        }
+                    ),
+                    400,
+                )
+
+            if manager1.lower() == manager2.lower():
+                return (
+                    jsonify(
+                        {"error": "Please select two different managers to compare."}
+                    ),
+                    400,
+                )
+
+            resolved_g1 = _resolve_manager_guid(manager1, all_managers)
+            resolved_g2 = _resolve_manager_guid(manager2, all_managers)
+
+            missing = []
+            if not resolved_g1:
+                missing.append(manager1)
+            if not resolved_g2:
+                missing.append(manager2)
+            if missing:
+                return (
+                    jsonify(
+                        {
+                            "error": f"Unknown manager(s): {', '.join(missing)}.",
+                            "available_managers": manager_names,
+                        }
+                    ),
+                    404,
+                )
+
+            if resolved_g1 == resolved_g2:
+                return (
+                    jsonify(
+                        {"error": "Please select two different managers to compare."}
+                    ),
+                    400,
+                )
+
+            report = _build_h2h_report(conn, resolved_g1, resolved_g2, enrichment)
+            return jsonify(report)
+
+    @flask_app.route("/api/sync", methods=["POST"])
+    def api_sync() -> Any:
+        """Download all historical seasons for a Yahoo league key and persist to SQLite."""
+        payload = request.get_json(silent=True)
+        if payload is None:
+            payload = request.form.to_dict() if request.form else {}
+
+        raw_key = payload.get("league_key") if isinstance(payload, dict) else None
+        league_key = raw_key.strip() if isinstance(raw_key, str) else ""
+        if not league_key:
             return (
                 jsonify(
                     {
-                        "error": "Both 'manager1' and 'manager2' query parameters are required."
+                        "error": (
+                            "A non-empty 'league_key' (e.g. '449.l.12345') is required."
+                        )
                     }
                 ),
                 400,
             )
 
-        if manager1.lower() == manager2.lower():
-            return (
-                jsonify({"error": "Please select two different managers to compare."}),
-                400,
+        try:
+            crawler = (
+                crawler_factory()
+                if crawler_factory is not None
+                else LeagueHistoryCrawler.from_env()
             )
-
-        # Case-insensitive lookup for convenience
-        lookup = {name.lower(): name for name in MANAGER_NAMES}
-        resolved_m1 = lookup.get(manager1.lower())
-        resolved_m2 = lookup.get(manager2.lower())
-
-        missing = []
-        if not resolved_m1:
-            missing.append(manager1)
-        if not resolved_m2:
-            missing.append(manager2)
-        if missing:
+            history = crawler.crawl(league_key)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except YahooConfigError as exc:
             return (
                 jsonify(
                     {
-                        "error": f"Unknown manager(s): {', '.join(missing)}.",
-                        "available_managers": MANAGER_NAMES,
+                        "error": (
+                            f"{exc} Run 'python3 auth_setup.py' to configure "
+                            "your Yahoo OAuth environment variables."
+                        )
                     }
                 ),
-                404,
+                503,
             )
+        except YahooAuthError as exc:
+            return jsonify({"error": f"Yahoo authentication failed: {exc}"}), 401
+        except YahooRateLimitError as exc:
+            return jsonify({"error": f"Yahoo API rate limit exceeded: {exc}"}), 429
+        except YahooAPIError as exc:
+            return jsonify({"error": f"Yahoo API error: {exc}"}), 502
 
-        return jsonify(build_h2h_report(resolved_m1, resolved_m2))
+        with _open_db() as conn:
+            stats = save_league_history(conn, history, commit=False)
+
+        return jsonify(
+            {
+                "status": "ok",
+                "league_key": league_key,
+                **stats,
+            }
+        )
 
     return flask_app
 

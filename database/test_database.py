@@ -11,15 +11,19 @@ from database import (
     database_session,
     get_all_time_standings,
     get_championship_totals,
+    get_champions_history,
     get_connection,
     get_head_to_head,
     get_manager,
+    get_manager_enrichment,
     get_manager_seasons,
     get_season_standings,
+    get_top_rivalries,
     init_db,
     list_managers,
     list_seasons,
     resolve_db_path,
+    save_league_history,
     upsert_manager,
     upsert_matchup,
     upsert_season,
@@ -516,3 +520,128 @@ def test_database_session_persistence_and_rollback(
     with database_session(db_file) as conn:
         assert get_manager(conn, "g1") is not None
         assert get_manager(conn, "g2") is None
+
+
+def test_dashboard_query_helpers(populated_db: sqlite3.Connection) -> None:
+    """Champions history, manager enrichment, and top rivalries reflect real SQLite rows."""
+    champs = get_champions_history(populated_db)
+    assert [c["season"] for c in champs] == [2023, 2022, 2021]
+    assert champs[0]["manager"] == "Alice"
+    assert champs[0]["runner_up"] == "Carol"
+    assert champs[1]["manager"] == "Bob"
+    assert champs[1]["championship_score"] == "139.0 - 131.0"
+    assert champs[2]["manager"] == "Alice"
+    assert champs[2]["championship_score"] == "145.2 - 128.8"
+
+    enrichment = get_manager_enrichment(populated_db)
+    assert enrichment["guid_alice"]["current_team"] == "Alice's Empire"
+    assert enrichment["guid_alice"]["best_finish"] == 1
+    assert enrichment["guid_alice"]["playoff_appearances"] == 3
+    assert enrichment["guid_bob"]["current_team"] == "Bob's Hangover"
+    assert enrichment["guid_bob"]["playoff_appearances"] == 2
+    assert enrichment["guid_eve"]["best_finish"] is None
+
+    rivalries = get_top_rivalries(populated_db, limit=2)
+    assert rivalries[0] == ("guid_alice", "guid_bob")
+
+
+def test_save_league_history_persists_yahoo_models(db_conn: sqlite3.Connection) -> None:
+    """save_league_history converts yahoo_api LeagueHistory objects into SQLite rows."""
+    from yahoo_api.models import (
+        LeagueHistory,
+        LeagueMetadata,
+        ManagerProfile,
+        Matchup,
+        MatchupTeam,
+        SeasonData,
+        TeamStanding,
+    )
+
+    history = LeagueHistory(
+        starting_league_key="449.l.100",
+        managers={
+            "g_a": ManagerProfile(guid="g_a", canonical_name="Alice", emails=["a@x.com"]),
+            "g_b": ManagerProfile(guid="g_b", canonical_name="Bob"),
+        },
+        seasons=[
+            SeasonData(
+                metadata=LeagueMetadata(
+                    league_key="449.l.100",
+                    league_id="100",
+                    name="Test League",
+                    season=2024,
+                    num_teams=2,
+                    is_finished=True,
+                ),
+                standings=[
+                    TeamStanding(
+                        league_key="449.l.100",
+                        season=2024,
+                        team_key="449.l.100.t.1",
+                        team_id="1",
+                        team_name="Aces",
+                        manager_guid="g_a",
+                        manager_nickname="Alice",
+                        rank=1,
+                        wins=10,
+                        losses=4,
+                        points_for=1500.0,
+                        points_against=1300.0,
+                    ),
+                    TeamStanding(
+                        league_key="449.l.100",
+                        season=2024,
+                        team_key="449.l.100.t.2",
+                        team_id="2",
+                        team_name="Blitz",
+                        manager_guid="g_b",
+                        manager_nickname="Bob",
+                        rank=2,
+                        wins=8,
+                        losses=6,
+                        points_for=1400.0,
+                        points_against=1450.0,
+                    ),
+                ],
+                matchups=[
+                    Matchup(
+                        league_key="449.l.100",
+                        season=2024,
+                        week=16,
+                        status="postevent",
+                        is_playoffs=True,
+                        winner_manager_guid="g_a",
+                        teams=[
+                            MatchupTeam("449.l.100.t.1", "1", "Aces", "g_a", points=130.5),
+                            MatchupTeam("449.l.100.t.2", "2", "Blitz", "g_b", points=112.0),
+                        ],
+                    ),
+                    # Pre-event matchup should be skipped
+                    Matchup(
+                        league_key="449.l.100",
+                        season=2024,
+                        week=17,
+                        status="preevent",
+                        teams=[
+                            MatchupTeam("449.l.100.t.1", "1", "Aces", "g_a", points=0.0),
+                            MatchupTeam("449.l.100.t.2", "2", "Blitz", "g_b", points=0.0),
+                        ],
+                    ),
+                ],
+            )
+        ],
+    )
+
+    summary = save_league_history(db_conn, history)
+    assert summary == {
+        "seasons_synced": 1,
+        "season_years": [2024],
+        "managers_synced": 2,
+        "team_seasons_synced": 2,
+        "matchups_synced": 1,
+    }
+    champs = get_champions_history(db_conn)
+    assert len(champs) == 1
+    assert champs[0]["manager"] == "Alice"
+    assert champs[0]["championship_score"] == "130.5 - 112.0"
+
